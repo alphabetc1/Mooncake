@@ -5,7 +5,9 @@
 
 #include "cuda_alike.h"
 
+#include <condition_variable>
 #include <functional>
+#include <thread>
 #include <iostream>
 #include <memory>
 #include <mutex>
@@ -148,7 +150,21 @@ class NvlinkTransport : public Transport {
         void* shm_addr;
         uint64_t length;
         int device_id{-1};
+        // Steady-clock ns of the last transfer that resolved through this
+        // mapping; read and written with atomic builtins under the shared lock.
+        uint64_t last_used_ns{0};
     };
+
+    // Unmaps peer segments no transfer used for MC_NVLINK_REMAP_IDLE_SEC. A
+    // mapping pins the peer's memory, so a peer that exits or unmounts a
+    // segment cannot reuse that memory until every importer drops it.
+    void reclaimIdleMappings();
+    void releaseMapping(const OpenedShmEntry& entry);
+    std::thread reclaim_thread_;
+    std::mutex reclaim_mutex_;
+    std::condition_variable reclaim_cv_;
+    bool reclaim_stop_{false};
+    uint64_t remap_idle_ns_{0};
 
     std::unordered_map<std::pair<uint64_t, uint64_t>, OpenedShmEntry, PairHash>
         remap_entries_;

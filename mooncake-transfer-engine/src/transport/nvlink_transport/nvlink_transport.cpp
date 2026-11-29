@@ -19,6 +19,7 @@
 #include <glog/logging.h>
 
 #include <algorithm>
+#include <chrono>
 #include <cassert>
 #include <cerrno>
 #include <cstddef>
@@ -663,6 +664,67 @@ NvlinkTransport::NvlinkTransport(std::shared_ptr<GpuIpcTransportPolicy> policy,
                                  bool use_fabric_mem)
     : use_fabric_mem_(use_fabric_mem), policy_(std::move(policy)) {
     if (!policy_) LOG(FATAL) << "NvlinkTransport requires a runtime policy";
+    const char *idle_env = std::getenv("MC_NVLINK_REMAP_IDLE_SEC");
+    const uint64_t idle_sec =
+        idle_env ? std::strtoull(idle_env, nullptr, 10) : 60;
+    remap_idle_ns_ = idle_sec * 1000000000ULL;
+    if (remap_idle_ns_ == 0) return;
+    // Scan four times per idle window, so a mapping lives at most 1.25x it.
+    const auto period = std::chrono::nanoseconds(
+        std::max<uint64_t>(remap_idle_ns_ / 4, 1000000000ULL));
+    reclaim_thread_ = std::thread([this, period] {
+        std::unique_lock<std::mutex> lock(reclaim_mutex_);
+        while (!reclaim_cv_.wait_for(lock, period,
+                                     [this] { return reclaim_stop_; })) {
+            lock.unlock();
+            reclaimIdleMappings();
+            lock.lock();
+        }
+    });
+}
+
+static uint64_t steadyNowNs() {
+    return std::chrono::duration_cast<std::chrono::nanoseconds>(
+               std::chrono::steady_clock::now().time_since_epoch())
+        .count();
+}
+
+void NvlinkTransport::releaseMapping(const OpenedShmEntry &entry) {
+    if (use_fabric_mem_) {
+        // The import handle was released after mapping, so unmapping drops
+        // this process's last reference to the peer's allocation.
+        cuMemUnmap((CUdeviceptr)entry.shm_addr, entry.length);
+        cuMemAddressFree((CUdeviceptr)entry.shm_addr, entry.length);
+        return;
+    }
+    cudaError_t close_err =
+        policy_->closeIpcMemHandle(entry.shm_addr, entry.device_id);
+    if (close_err != cudaSuccess) {
+        LOG(ERROR) << policy_->displayName()
+                   << ": cudaIpcCloseMemHandle failed: "
+                   << cudaGetErrorString(close_err);
+    }
+}
+
+void NvlinkTransport::reclaimIdleMappings() {
+    const uint64_t now = steadyNowNs();
+    size_t released = 0;
+    RWSpinlock::WriteGuard guard(remap_lock_);
+    for (auto it = remap_entries_.begin(); it != remap_entries_.end();) {
+        const uint64_t last =
+            __atomic_load_n(&it->second.last_used_ns, __ATOMIC_RELAXED);
+        if (now - last < remap_idle_ns_) {
+            ++it;
+            continue;
+        }
+        releaseMapping(it->second);
+        it = remap_entries_.erase(it);
+        ++released;
+    }
+    if (released) {
+        LOG(INFO) << "NvlinkTransport: released " << released
+                  << " idle peer segment mapping(s)";
+    }
 }
 //     int num_devices = getNumDevices();
 //     if (globalConfig().trace) {
@@ -692,21 +754,15 @@ NvlinkTransport::NvlinkTransport(std::shared_ptr<GpuIpcTransportPolicy> policy,
 // }
 
 NvlinkTransport::~NvlinkTransport() {
-    if (use_fabric_mem_) {
-        for (auto &entry : remap_entries_) {
-            freePinnedLocalMemory(entry.second.shm_addr);
+    if (reclaim_thread_.joinable()) {
+        {
+            std::lock_guard<std::mutex> lock(reclaim_mutex_);
+            reclaim_stop_ = true;
         }
-    } else {
-        for (auto &entry : remap_entries_) {
-            cudaError_t close_err = policy_->closeIpcMemHandle(
-                entry.second.shm_addr, entry.second.device_id);
-            if (close_err != cudaSuccess) {
-                LOG(ERROR) << policy_->displayName()
-                           << ": cudaIpcCloseMemHandle failed: "
-                           << cudaGetErrorString(close_err);
-            }
-        }
+        reclaim_cv_.notify_all();
+        reclaim_thread_.join();
     }
+    for (auto &entry : remap_entries_) releaseMapping(entry.second);
     remap_entries_.clear();
 #if MOONCAKE_NVLINK_HOST_NUMA_ENABLED
     std::lock_guard<std::mutex> lock(register_mutex_);
@@ -1068,6 +1124,8 @@ int NvlinkTransport::registerLocalMemory(void *addr, size_t length,
         CUmemFabricHandle export_handle;
         result = cuMemExportToShareableHandle(&export_handle, handle,
                                               CU_MEM_HANDLE_TYPE_FABRIC, 0);
+        // The retained reference must not outlive the owner's free.
+        cuMemRelease(handle);
         if (result != CUDA_SUCCESS) {
             LOG(ERROR)
                 << "NvlinkTransport: cuMemExportToShareableHandle failed: "
@@ -1336,10 +1394,12 @@ int NvlinkTransport::relocateSharedMemoryAddress(uint64_t &dest_addr,
         if (!entry.shm_name.empty() && entry.addr <= dest_addr &&
             dest_addr + length <= entry.addr + entry.length) {
             remap_lock_.lockShared();
-            if (remap_entries_.count(std::make_pair(target_id, entry.addr))) {
-                auto shm_addr =
-                    remap_entries_[std::make_pair(target_id, entry.addr)]
-                        .shm_addr;
+            auto found =
+                remap_entries_.find(std::make_pair(target_id, entry.addr));
+            if (found != remap_entries_.end()) {
+                auto shm_addr = found->second.shm_addr;
+                __atomic_store_n(&found->second.last_used_ns, steadyNowNs(),
+                                 __ATOMIC_RELAXED);
                 remap_lock_.unlockShared();
                 dest_addr = dest_addr - entry.addr + ((uint64_t)shm_addr);
                 return 0;
@@ -1420,6 +1480,9 @@ int NvlinkTransport::relocateSharedMemoryAddress(uint64_t &dest_addr,
                                    << result;
                         return -1;
                     }
+                    // The mapping keeps the allocation alive; holding the
+                    // import handle too would pin it past releaseMapping().
+                    cuMemRelease(handle);
                     OpenedShmEntry shm_entry;
                     shm_entry.shm_addr = shm_addr;
                     shm_entry.length = entry.length;
@@ -1430,9 +1493,10 @@ int NvlinkTransport::relocateSharedMemoryAddress(uint64_t &dest_addr,
                     return -1;
                 }
             }
-            auto shm_addr =
-                remap_entries_[std::make_pair(target_id, entry.addr)].shm_addr;
-            dest_addr = dest_addr - entry.addr + ((uint64_t)shm_addr);
+            auto &mapped =
+                remap_entries_[std::make_pair(target_id, entry.addr)];
+            mapped.last_used_ns = steadyNowNs();
+            dest_addr = dest_addr - entry.addr + ((uint64_t)mapped.shm_addr);
             return 0;
         }
         index++;
@@ -1555,6 +1619,8 @@ void *NvlinkTransport::allocatePinnedLocalMemory(size_t size) {
         cuMemRelease(handle);
         return nullptr;
     }
+    // The mapping keeps the allocation alive; freePinnedLocalMemory() drops it.
+    cuMemRelease(handle);
     return ptr;
 }
 
